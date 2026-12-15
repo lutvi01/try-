@@ -1,28 +1,80 @@
 --[[
-	คนใต้เนทีฟ - Native Southerner | Universal Client Cheat
+	คนใต้เนทีฟ - Native Southerner | Xeno Client Cheat
 	Universe: 10775400864   Root place: 129481103505596
 
-	HOW TO USE
-	  1. Open Roblox and join the game.
-	  2. Attach your executor (Delta, Fluxus, Wave, Codex, ...).
-	  3. Paste this whole file, Execute.
-	  4. Press RightControl to open/close the menu.
+	HOW TO USE (Xeno)
+	  1. Join the game and wait until the map has fully loaded.
+	  2. Attach Xeno, paste this file (or the loader URL), Execute.
+	  3. Press RightControl to open/close the menu.
 
-	NOTES
+	XENO NOTES
+	  - Xeno does not expose every UNC function. Nothing here is required: every
+	    executor function is probed once at the top (see "executor capabilities")
+	    and each feature degrades to a Roblox-native path when it is missing.
+	  - Input is fired through firesignal / fireclickdetector / fireproximityprompt
+	    when Xeno provides them, and through VirtualInputManager otherwise.
+	  - syn.* is only used when present, so this runs on Xeno without it.
+
+	GENERAL NOTES
 	  - Client-side only. Points are not stored on the server, so a rejoin resets them.
 	  - Auto-Fish/Auto-Farm work off the game's real prompts and click detectors, but
 	    the game updates often, so pattern lists are at the top of the config if a
 	    rename ever needs patching.
 --]]
 
-if getgenv and getgenv().NS_CHEAT and getgenv().NS_CHEAT.Destroy then
-	pcall(getgenv().NS_CHEAT.Destroy)
+-- ============================================================
+-- executor capabilities (probed once, never assumed)
+-- ============================================================
+
+-- Xeno lacks parts of UNC, so each executor global is looked up defensively
+-- instead of being called directly. Anything missing just returns nil.
+local function envTables()
+	local found = {}
+	local ok, genv = pcall(function()
+		return getgenv
+	end)
+	if ok and type(genv) == "function" then
+		local ok2, table_ = pcall(genv)
+		if ok2 and type(table_) == "table" then
+			table.insert(found, table_)
+		end
+	end
+	local ok3, globals = pcall(function()
+		return _G
+	end)
+	if ok3 and type(globals) == "table" then
+		table.insert(found, globals)
+	end
+	local ok4, getfenvFn = pcall(function()
+		return getfenv
+	end)
+	if ok4 and type(getfenvFn) == "function" then
+		local ok5, table_ = pcall(getfenvFn, 0)
+		if ok5 and type(table_) == "table" then
+			table.insert(found, table_)
+		end
+	end
+	return found
 end
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local ProximityPromptService = game:GetService("ProximityPromptService")
+local function probe(name)
+	for _, environment in ipairs(envTables()) do
+		local ok, value = pcall(function()
+			return environment[name]
+		end)
+		if ok and value ~= nil then
+			return value
+		end
+	end
+	return nil
+end
+
+local getgenvGlobal = probe("getgenv")
+local gethuiGlobal = probe("gethui")
+local firesignalGlobal = probe("firesignal")
+local fireclickdetectorGlobal = probe("fireclickdetector")
+local fireproximitypromptGlobal = probe("fireproximityprompt")
+local synGlobal = probe("syn")
 
 local VirtualInputManager
 do
@@ -33,6 +85,16 @@ do
 		VirtualInputManager = svc
 	end
 end
+
+-- tear down a previous instance instead of stacking menus
+if getgenvGlobal and getgenvGlobal().NS_CHEAT and getgenvGlobal().NS_CHEAT.Destroy then
+	pcall(getgenvGlobal().NS_CHEAT.Destroy)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local LocalPlayer = Players.LocalPlayer or Players:WaitForChild("Player", 20)
 if not LocalPlayer then
@@ -127,8 +189,8 @@ end
 -- ============================================================
 
 local guiParent
-if gethui then
-	local ok, hui = pcall(gethui)
+if gethuiGlobal then
+	local ok, hui = pcall(gethuiGlobal)
 	if ok and hui then
 		guiParent = hui
 	end
@@ -151,7 +213,16 @@ screen.Name = "NS_Cheat"
 screen.ResetOnSpawn = false
 screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screen.IgnoreGuiInset = true
-screen.Parent = guiParent
+
+-- CoreGui can reject the parent on some builds, so fall back to PlayerGui
+do
+	local ok = pcall(function()
+		screen.Parent = guiParent
+	end)
+	if not ok or not screen.Parent then
+		screen.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+end
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
@@ -737,9 +808,9 @@ local function clickGui(button)
 	if not button then
 		return
 	end
-	if firesignal then
+	if firesignalGlobal then
 		local ok = pcall(function()
-			firesignal(button.MouseButton1Click)
+			firesignalGlobal(button.MouseButton1Click)
 		end)
 		if ok then
 			return
@@ -784,9 +855,21 @@ local function fireDetectorsNear(position, radius)
 		if parent then
 			local part = parent:IsA("BasePart") and parent or parent:FindFirstAncestorOfClass("BasePart")
 			if part and (part.Position - position).Magnitude ^ 2 <= radiusSq then
-				pcall(function()
-					fireclickdetector(detector)
-				end)
+				if fireclickdetectorGlobal then
+					pcall(fireclickdetectorGlobal, detector)
+				elseif VirtualInputManager then
+					-- no fireclickdetector on this executor: click it through the viewport
+					local camera = workspace.CurrentCamera
+					if camera then
+						local point, onScreen = camera:WorldToViewportPoint(part.Position)
+						if onScreen then
+							pcall(function()
+								VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, true, game, 1)
+								VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 1)
+							end)
+						end
+					end
+				end
 			end
 		end
 	end
@@ -848,14 +931,21 @@ track(ProximityPromptService.PromptShown:Connect(function(prompt)
 		local ok = pcall(function()
 			prompt:InputHoldBegin()
 		end)
-		if ok and prompt.HoldDuration > 0 then
-			task.wait(prompt.HoldDuration + 0.05)
-		else
-			task.wait(0.05)
+		if ok then
+			if prompt.HoldDuration > 0 then
+				task.wait(prompt.HoldDuration + 0.05)
+			else
+				task.wait(0.05)
+			end
+			pcall(function()
+				prompt:InputHoldEnd()
+			end)
+			return
 		end
-		pcall(function()
-			prompt:InputHoldEnd()
-		end)
+		-- InputHoldBegin can be blocked on some executors; fire the prompt instead
+		if fireproximitypromptGlobal then
+			pcall(fireproximitypromptGlobal, prompt)
+		end
 	end)
 end))
 
@@ -1038,16 +1128,18 @@ local function destroy()
 	end)
 end
 
-if getgenv then
-	getgenv().NS_CHEAT = {
-		Destroy = destroy,
-		State = state,
-	}
+if getgenvGlobal then
+	pcall(function()
+		getgenvGlobal().NS_CHEAT = {
+			Destroy = destroy,
+			State = state,
+		}
+	end)
 end
 
 -- restore on script end
-if syn and syn.protect_gui then
-	pcall(syn.protect_gui, screen)
+if synGlobal and synGlobal.protect_gui then
+	pcall(synGlobal.protect_gui, screen)
 end
 
 status.Text = "loaded"
