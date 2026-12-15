@@ -132,7 +132,11 @@ local patterns = {
 	rod = { "rod", "reel", "เบ็ด", "คันเบ็ด" },
 	fish = { "fish", "ปลา", "grouper", "crab", "ปู", "betta", "กุ้ง" },
 	police = { "police", "marine", "guard", "ตำรวจ", "ยาม", "เจ้าหน้าที่", "marinepolice" },
-	fruit = { "durian", "coconut", "sator", "palm", "rubber", "ทุเรียน", "มะพร้าว", "กระถาง", "ยาง" },
+	fruit = {
+		"durian", "coconut", "sator", "palm", "rubber", "mango", "banana", "orange", "apple",
+		"ทุเรียน", "มะพร้าว", "กระถาง", "ยาง", "มะม่วง", "กล้วย", "ส้ม", "แอปเปิล",
+		"fruit", "ผลไม้", "tree", "ต้น", "plant", "crop", "harvest", "เก็บ", "plantation",
+	},
 	catch = { "catch", "reel", "จับ", "ดึง", "เก็บ" },
 	wanted = { "wanted", "star", "ดาว", "police" },
 }
@@ -456,7 +460,90 @@ onToggle.fly = function()
 	setFly(state.fly)
 end
 
-local waterY
+local waterY, waterHold, waterState = nil, 0, 0
+local waterRay = RaycastParams.new()
+waterRay.FilterType = Enum.RaycastFilterType.Exclude
+
+-- Pinning the root part fights the humanoid, so the cheat drops a small
+-- invisible platform under the feet instead: the character then stands on solid
+-- ground, keeps normal walk speed and can still jump.
+local waterPart
+
+local waterNames = { "water", "ocean", "sea", "river", "น้ำ", "ทะเล", "แม่น้ำ" }
+
+-- The sea is not always terrain water and not always a collidable part, so the
+-- check looks for either signal. A single ray would stop at the first dock or
+-- boat overhead, so it walks down through non-water hits until it reaches the
+-- surface. The ray starts well above the head and points down, so it still finds
+-- the surface while submerged; a short grace period keeps the pin from
+-- flickering when the character dips under the surface.
+local function findWaterSurface(origin)
+	local point = origin + Vector3.new(0, 80, 0)
+	local remaining = 200
+	for _ = 1, 6 do
+		local hit = workspace:Raycast(point, Vector3.new(0, -remaining, 0), waterRay)
+		if not hit then
+			return nil
+		end
+		if hit.Material == Enum.Material.Water or matches(hit.Instance.Name, waterNames) then
+			return hit.Position.Y
+		end
+		-- a sea built from a plain part is normally anchored and non-collidable,
+		-- and it is always a wide slab; small decorations are passed through
+		if not hit.Instance.CanCollide then
+			local size = hit.Instance.Size
+			if size.X * size.Z >= 50 then
+				return hit.Position.Y
+			end
+		end
+		remaining -= (point.Y - hit.Position.Y) + 0.5
+		if remaining <= 0 then
+			return nil
+		end
+		point = hit.Position - Vector3.new(0, 0.5, 0)
+	end
+	return nil
+end
+
+local function waterSurfaceY(hrp)
+	local char = getChar()
+	if char then
+		waterRay.FilterDescendantsInstances = { char }
+	end
+	local hum = getHum()
+	local humState, floor
+	if hum then
+		local ok, current = pcall(function()
+			return hum:GetState()
+		end)
+		if ok then
+			humState = current
+		end
+		floor = hum.FloorMaterial
+	end
+	local surfaceY = findWaterSurface(hrp.Position)
+	-- only pin when the surface is within reach, not when passing far above
+	if surfaceY and math.abs(surfaceY - hrp.Position.Y) < 40 then
+		local airborne = humState == Enum.HumanoidStateType.Swimming
+			or humState == Enum.HumanoidStateType.Jumping
+			or humState == Enum.HumanoidStateType.Freefall
+			or floor == Enum.Material.Air
+			or floor == Enum.Material.Water
+		-- standing on a dock above the sea should stay on the dock
+		if airborne then
+			return surfaceY
+		end
+		-- already standing on our own platform: keep following the surface
+		if waterPart and waterPart.Parent and math.abs(hrp.Position.Y - surfaceY) < 5 then
+			return surfaceY
+		end
+	end
+	-- no surface found: while swimming keep the height we already hold
+	if floor == Enum.Material.Water or humState == Enum.HumanoidStateType.Swimming then
+		return waterY or hrp.Position.Y
+	end
+	return nil
+end
 
 track(RunService.RenderStepped:Connect(function()
 	if not state.fly and not state.water then
@@ -465,7 +552,6 @@ track(RunService.RenderStepped:Connect(function()
 	if not alive() then
 		return
 	end
-	local hum = getHum()
 	local hrp = getHRP()
 	local camera = workspace.CurrentCamera
 
@@ -507,11 +593,69 @@ track(RunService.RenderStepped:Connect(function()
 	end
 
 	if state.water then
-		if hum.FloorMaterial == Enum.Material.Water then
-			waterY = waterY or hrp.Position.Y
-			hrp.CFrame = CFrame.new(hrp.Position.X, waterY, hrp.Position.Z) * (hrp.CFrame - hrp.Position)
+		local hum = getHum()
+		local humState
+		if hum then
+			local ok, current = pcall(function()
+				return hum:GetState()
+			end)
+			if ok then
+				humState = current
+			end
+		end
+		local velocity = hrp.AssemblyLinearVelocity
+		local surfaceY = waterSurfaceY(hrp)
+		-- let an actual jump through instead of pinning it back down
+		local jumping = (humState == Enum.HumanoidStateType.Jumping or humState == Enum.HumanoidStateType.Freefall)
+			and velocity.Y > 1
+		if surfaceY then
+			waterHold = os.clock()
+			waterY = surfaceY
+			-- park the platform just under the feet so the humanoid stands on it
+			if not waterPart or not waterPart.Parent then
+				waterPart = Instance.new("Part")
+				waterPart.Name = "NS_WaterPlatform"
+				waterPart.Size = Vector3.new(18, 1, 18)
+				waterPart.Anchored = true
+				waterPart.CanCollide = true
+				waterPart.CanTouch = false
+				waterPart.CanQuery = false
+				waterPart.Massless = true
+				waterPart.Transparency = 0.85
+				waterPart.Color = Color3.fromRGB(120, 200, 255)
+				waterPart.Material = Enum.Material.SmoothPlastic
+				waterPart.Parent = workspace
+			end
+			waterPart.CFrame = CFrame.new(hrp.Position.X, surfaceY - 0.5, hrp.Position.Z)
+			if not jumping then
+				-- small nudge back up if physics drops us through the surface
+				if hrp.Position.Y < surfaceY + 2.4 then
+					local lift = surfaceY + 2.9
+					hrp.CFrame = CFrame.new(hrp.Position.X, lift, hrp.Position.Z) * (hrp.CFrame - hrp.Position)
+					hrp.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+				end
+				-- Swimming halves the walk speed; nudge the humanoid back to Running a
+				-- few times a second so movement on the surface stays at normal speed
+				if hum and humState == Enum.HumanoidStateType.Swimming and os.clock() - waterState > 0.25 then
+					waterState = os.clock()
+					pcall(function()
+						hum:ChangeState(Enum.HumanoidStateType.Running)
+					end)
+				end
+			end
+		elseif jumping then
+			waterHold = os.clock()
+		elseif waterY and os.clock() - waterHold < 0.4 then
+			-- just stepped past the edge; keep the same height briefly
+			if waterPart and waterPart.Parent then
+				waterPart.CFrame = CFrame.new(hrp.Position.X, waterY - 0.5, hrp.Position.Z)
+			end
 		else
 			waterY = nil
+			if waterPart and waterPart.Parent then
+				waterPart:Destroy()
+				waterPart = nil
+			end
 		end
 	end
 end))
@@ -558,8 +702,12 @@ onToggle.noclip = function()
 end
 
 onToggle.water = function()
-	if not state.water then
-		waterY = nil
+	waterY = nil
+	waterHold = 0
+	waterState = 0
+	if not state.water and waterPart then
+		waterPart:Destroy()
+		waterPart = nil
 	end
 end
 
@@ -612,6 +760,10 @@ end))
 LocalPlayer.CharacterAdded:Connect(function()
 	clearFly()
 	waterY = nil
+	if waterPart then
+		waterPart:Destroy()
+		waterPart = nil
+	end
 	if state.fly then
 		task.wait(1)
 		setFly(true)
@@ -826,21 +978,115 @@ local function clickGui(button)
 	end
 end
 
--- click detectors are collected from nearby parts, so no full workspace scan
+-- Click detectors / prompts are collected from nearby parts, so no full workspace scan
 local detectorCache = {}
 local detectorClock = 0
 local detectorOrigin = Vector3.zero
+
+-- detectors/prompts hang off parts, models or folders; resolve a usable position
+local function objectPosition(object)
+	local parent = object.Parent
+	if not parent then
+		return nil
+	end
+	if parent:IsA("BasePart") then
+		return parent.Position
+	end
+	local part = parent:FindFirstAncestorOfClass("BasePart")
+	if part then
+		return part.Position
+	end
+	local model = parent:IsA("Model") and parent or parent:FindFirstAncestorOfClass("Model")
+	if model then
+		local ok, pivot = pcall(function()
+			return model:GetPivot().Position
+		end)
+		if ok then
+			return pivot
+		end
+	end
+	return nil
+end
 
 local function rebuildDetectors(position)
 	detectorClock = os.clock()
 	detectorOrigin = position
 	table.clear(detectorCache)
-	for _, part in ipairs(partsNear(position, 220, 250)) do
-		for _, child in ipairs(part:GetChildren()) do
-			if child:IsA("ClickDetector") then
-				table.insert(detectorCache, child)
+	local seen = {}
+	local function scan(root)
+		for _, child in ipairs(root:GetChildren()) do
+			if (child:IsA("ClickDetector") or child:IsA("ProximityPrompt")) and not seen[child] then
+				seen[child] = true
+				local at = objectPosition(child)
+				if at then
+					table.insert(detectorCache, { object = child, position = at })
+				end
 			end
 		end
+	end
+	for _, part in ipairs(partsNear(position, 220, 250)) do
+		scan(part)
+		local parent = part.Parent
+		if parent and parent ~= workspace then
+			scan(parent)
+			local grandparent = parent.Parent
+			if grandparent and grandparent ~= workspace then
+				scan(grandparent)
+			end
+		end
+	end
+end
+
+local function clickAt(position)
+	if not VirtualInputManager then
+		return
+	end
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local point, onScreen = camera:WorldToViewportPoint(position)
+	if not onScreen then
+		return
+	end
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, true, game, 1)
+		task.wait(0.02)
+		VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 1)
+	end)
+end
+
+local function fireOne(object)
+	if object:IsA("ProximityPrompt") then
+		if fireproximitypromptGlobal then
+			pcall(fireproximitypromptGlobal, object)
+			return
+		end
+		-- InputHoldBegin blocks for HoldDuration, so release it from a task instead
+		local ok = pcall(function()
+			object:InputHoldBegin()
+		end)
+		if ok then
+			task.delay(math.max(object.HoldDuration, 0.05) + 0.05, function()
+				pcall(function()
+					object:InputHoldEnd()
+				end)
+			end)
+			return
+		end
+		local at = objectPosition(object)
+		if at then
+			clickAt(at)
+		end
+		return
+	end
+	if fireclickdetectorGlobal then
+		pcall(fireclickdetectorGlobal, object)
+		return
+	end
+	local at = objectPosition(object)
+	if at then
+		clickAt(at)
 	end
 end
 
@@ -850,29 +1096,18 @@ local function fireDetectorsNear(position, radius)
 		rebuildDetectors(position)
 	end
 	local radiusSq = radius * radius
-	for _, detector in ipairs(detectorCache) do
-		local parent = detector.Parent
-		if parent then
-			local part = parent:IsA("BasePart") and parent or parent:FindFirstAncestorOfClass("BasePart")
-			if part and (part.Position - position).Magnitude ^ 2 <= radiusSq then
-				if fireclickdetectorGlobal then
-					pcall(fireclickdetectorGlobal, detector)
-				elseif VirtualInputManager then
-					-- no fireclickdetector on this executor: click it through the viewport
-					local camera = workspace.CurrentCamera
-					if camera then
-						local point, onScreen = camera:WorldToViewportPoint(part.Position)
-						if onScreen then
-							pcall(function()
-								VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, true, game, 1)
-								VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 1)
-							end)
-						end
-					end
-				end
+	local fired = 0
+	for _, entry in ipairs(detectorCache) do
+		local object = entry.object
+		if object.Parent and (entry.position - position).Magnitude ^ 2 <= radiusSq then
+			fireOne(object)
+			fired += 1
+			if fired >= 6 then
+				break
 			end
 		end
 	end
+	return fired
 end
 
 local function hasRodEquipped()
@@ -982,6 +1217,122 @@ end)
 -- ============================================================
 
 local farmCooldown = setmetatable({}, { __mode = "k" })
+local farmRay = RaycastParams.new()
+farmRay.FilterType = Enum.RaycastFilterType.Exclude
+
+-- harvest points are ProximityPrompts whose ActionText says "harvest"/"collect",
+-- so the prompt text is the primary signal; object names are only a fallback
+local harvest = {
+	"harvest", "collect", "pick", "gather", "chop", "cut", "shake", "take",
+	"เก็บ", "เก็บเกี่ยว", "ตัด", "เด็ด", "โค่น",
+}
+
+local function promptHarvest(prompt)
+	return matches(prompt.ActionText, harvest) or matches(prompt.ObjectText, harvest)
+		or matches(prompt.Name, harvest)
+end
+
+local function objectModel(object)
+	local parent = object.Parent
+	if not parent then
+		return nil
+	end
+	if parent:IsA("Model") then
+		return parent
+	end
+	return parent:FindFirstAncestorOfClass("Model")
+end
+
+-- nearest unused harvest prompt around the player
+local function findFarmPrompt(origin, radius)
+	local seen, seenRoot = {}, {}
+	local best, bestDistance = nil, math.huge
+	local function scan(root)
+		if not root or seenRoot[root] then
+			return
+		end
+		seenRoot[root] = true
+		for _, child in ipairs(root:GetChildren()) do
+			if child:IsA("ProximityPrompt") and not seen[child] then
+				seen[child] = true
+				if child.Enabled and promptHarvest(child) then
+					local at = objectPosition(child)
+					if at then
+						local distance = (at - origin).Magnitude
+						if distance < bestDistance and os.clock() - (farmCooldown[child] or 0) >= 1.5 then
+							bestDistance = distance
+							best = child
+						end
+					end
+				end
+			end
+		end
+	end
+	for _, part in ipairs(partsNear(origin, radius, 400)) do
+		scan(part)
+		local parent = part.Parent
+		if parent and parent ~= workspace then
+			scan(parent)
+			scan(parent.Parent)
+		end
+	end
+	return best
+end
+
+local function farmSpot(base, model)
+	-- land on the ground under the target instead of inside the canopy: skip
+	-- anything belonging to the target itself and re-cast below it
+	local char = getChar()
+	local ignore = {}
+	if char then
+		ignore[1] = char
+	end
+	local spot
+	for _ = 1, 4 do
+		farmRay.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(base + Vector3.new(0, 8, 0), Vector3.new(0, -80, 0), farmRay)
+		if not hit then
+			break
+		end
+		local hitInstance = hit.Instance
+		local inside = model and (hitInstance == model or hitInstance:IsDescendantOf(model))
+		if not inside then
+			spot = hit.Position
+			break
+		end
+		table.insert(ignore, hitInstance)
+	end
+	return (spot or base) + Vector3.new(0, 3, 0)
+end
+
+-- trees are Models, so match the whole model name, not just the leaf part name
+local function isFarmTarget(part)
+	local parent = part.Parent
+	if parent and parent ~= workspace then
+		if matches(parent.Name, patterns.fruit) then
+			return true
+		end
+		local model = parent:FindFirstAncestorOfClass("Model")
+		if model and matches(model.Name, patterns.fruit) then
+			return true
+		end
+	end
+	return matches(part.Name, patterns.fruit)
+end
+
+local function farmAnchor(part)
+	local model = part:IsA("Model") and part or part:FindFirstAncestorOfClass("Model")
+	local base = part.Position
+	if model then
+		local ok, pivot = pcall(function()
+			return model:GetPivot().Position
+		end)
+		if ok then
+			base = pivot
+		end
+	end
+	return farmSpot(base, model)
+end
 
 task.spawn(function()
 	while screen.Parent do
@@ -989,26 +1340,51 @@ task.spawn(function()
 		if state.autofarm and alive() then
 			local hrp = getHRP()
 			local origin = hrp.Position
-			local best, bestDistance = nil, cfg.farmRange
-
-			-- only nearby parts instead of the whole workspace tree
-			for _, part in ipairs(partsNear(origin, cfg.farmRange, 200)) do
-				if matches(part.Name, patterns.fruit) then
-					local distance = (part.Position - origin).Magnitude
-					if distance < bestDistance then
-						best, bestDistance = part, distance
+			local prompt = findFarmPrompt(origin, cfg.farmRange)
+			if prompt then
+				farmCooldown[prompt] = os.clock()
+				local at = objectPosition(prompt) or origin
+				local label = prompt.ActionText
+				if label == "" then
+					label = prompt.Name
+				end
+				local spot = farmSpot(at, objectModel(prompt))
+				hrp.CFrame = CFrame.new(spot)
+				task.wait(0.2)
+				hrp.CFrame = CFrame.new(spot)
+				fireOne(prompt)
+				status.Text = "auto-farm: " .. label
+			else
+				-- fallback for trees without prompts: match object names
+				local best, bestDistance, skipped, closest = nil, math.huge, 0, nil
+				for _, part in ipairs(partsNear(origin, cfg.farmRange, 600)) do
+					if isFarmTarget(part) then
+						local distance = (part.Position - origin).Magnitude
+						closest = closest or part
+						if os.clock() - (farmCooldown[part] or 0) < 1.5 then
+							skipped += 1
+						elseif distance < bestDistance then
+							bestDistance = distance
+							best = part
+						end
 					end
 				end
-			end
-
-			if best then
-				local last = farmCooldown[best] or 0
-				if os.clock() - last > 1.5 then
+				if best then
 					farmCooldown[best] = os.clock()
-					hrp.CFrame = CFrame.new(best.Position + Vector3.new(0, 3, 0))
-					task.wait(0.15)
-					fireDetectorsNear(best.Position, 14)
-					status.Text = ("auto-farm: %s"):format(best.Name)
+					local spot = farmAnchor(best)
+					hrp.CFrame = CFrame.new(spot)
+					task.wait(0.2)
+					hrp.CFrame = CFrame.new(spot)
+					local fired = fireDetectorsNear(spot, 20)
+					if fired == 0 then
+						-- no prompt/clickdetector nearby: click the target itself
+						clickAt(best.Position)
+					end
+					status.Text = ("auto-farm: %s (%d)"):format(best.Name, fired)
+				elseif closest then
+					status.Text = ("auto-farm: waiting (%d)"):format(skipped)
+				else
+					status.Text = "auto-farm: no harvest prompt in range"
 				end
 			end
 		end
@@ -1113,6 +1489,12 @@ local function destroy()
 	end
 	waterY = nil
 	baseWalk, baseJump = nil, nil
+	if waterPart then
+		pcall(function()
+			waterPart:Destroy()
+		end)
+		waterPart = nil
+	end
 	for _, conn in ipairs(connections) do
 		pcall(function()
 			conn:Disconnect()
